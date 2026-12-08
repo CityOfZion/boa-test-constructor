@@ -1,3 +1,5 @@
+import asyncio
+import itertools
 import json
 import pathlib
 import threading
@@ -11,8 +13,10 @@ import platform
 import re
 from neo3.core import types
 from neo3.wallet import wallet, account
+from neo3.api import noderpc
 from neo3.api.wrappers import ChainFacade
 from neo3.api.helpers.txbuilder import START_IGNORE_RUNTIMELOG, STOP_IGNORE_RUNTIMELOG
+from neo3.vm import ScriptBuilder, Syscalls
 from typing import Optional
 from dataclasses import dataclass
 
@@ -32,6 +36,14 @@ RE_CAPTURE_STOP_IGNORE_MARKER = re.compile(
     r"INFO\truntime log\t{\"tx\": \"(.*?)\", \"script\": \".*?\", \"msg\": \""
     + STOP_IGNORE_RUNTIMELOG
     + '"'
+)
+
+SYNC_RUNTIMELOG = "SYNC_RUNTIMELOG_"
+
+RE_CAPTURE_SYNC_MARKER = re.compile(
+    r"INFO\truntime log\t{\"tx\": \".*?\", \"script\": \".*?\", \"msg\": \"("
+    + SYNC_RUNTIMELOG
+    + r"\d+)\""
 )
 
 
@@ -65,6 +77,8 @@ class NeoGoNode:
         self._terminate = False
         self._parse_config()
         self.runtime_logs = []
+        self._sync_ids = itertools.count()
+        self._sync_events: dict[str, threading.Event] = {}
 
     def start(self):
         log.debug("starting")
@@ -93,7 +107,10 @@ class NeoGoNode:
                     self._ready = True
                     # WARNING: do not terminate this loop. stdout must be read as long as the process lives otherwise
                     # we'll eventually hit the PIPE buffer limit and hang the child process.
-                if RE_CAPTURE_START_IGNORE_MARKER.match(output) is not None:
+                if (match := RE_CAPTURE_SYNC_MARKER.match(output)) is not None:
+                    if (event := self._sync_events.get(match.group(1))) is not None:
+                        event.set()
+                elif RE_CAPTURE_START_IGNORE_MARKER.match(output) is not None:
                     capture = False
                 elif RE_CAPTURE_STOP_IGNORE_MARKER.match(output) is not None:
                     capture = True
@@ -122,6 +139,28 @@ class NeoGoNode:
         if self._thread is not None and self._thread.is_alive():
             self._terminate = True
         log.debug("stopped")
+
+    async def sync_runtime_logs(self, timeout: float = 10.0) -> None:
+        """
+        Wait until all output the node wrote so far has been processed, so that `runtime_logs` includes the logs of
+        every invocation that completed before this call.
+
+        The logs are read from the node's stdout by a separate thread, which can lag behind the RPC responses.
+        This logs a unique marker and waits until that thread has seen it.
+        """
+        marker = f"{SYNC_RUNTIMELOG}{next(self._sync_ids)}"
+        event = threading.Event()
+        self._sync_events[marker] = event
+        try:
+            sb = ScriptBuilder()
+            sb.emit_push(marker)
+            sb.emit_syscall(Syscalls.SYSTEM_RUNTIME_LOG)
+            async with noderpc.NeoRpcClient(self.facade.rpc_host) as client:
+                await client.invoke_script(sb.to_array())
+            if not await asyncio.to_thread(event.wait, timeout):
+                raise TimeoutError("timed out waiting for the node's runtime logs")
+        finally:
+            del self._sync_events[marker]
 
     def reset(self):
         # neo-go uses an in memory database so there's no need to reset anything

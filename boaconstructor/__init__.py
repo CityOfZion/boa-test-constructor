@@ -159,6 +159,7 @@ class SmartContractTestCase(unittest.IsolatedAsyncioTestCase):
             receipt = await facade.test_invoke(
                 contract.call_function(method, args), signers=signing_pairs
             )
+        await cls.node.sync_runtime_logs()
         cls._check_vmstate(receipt)
         exec_result = receipt.result
         notifications = receipt.notifications
@@ -218,6 +219,7 @@ class SmartContractTestCase(unittest.IsolatedAsyncioTestCase):
         receipt = await cls.node.facade.invoke(
             GenericContract.deploy(_nef, _manifest), signers=[sign_pair]
         )
+        await cls.node.sync_runtime_logs()
         return receipt.result
 
     @classmethod
@@ -252,6 +254,7 @@ class SmartContractTestCase(unittest.IsolatedAsyncioTestCase):
             signers=[sign_pair],
             system_fee=system_fee,
         )
+        await cls.node.sync_runtime_logs()
         if receipt.state == "FAULT":
             exception = receipt.exception
             if exception is not None and "ASSERT" in exception:
