@@ -1,6 +1,9 @@
 import asyncio
 import json
+import time
+from unittest import mock
 from boaconstructor import SmartContractTestCase
+from boaconstructor.node import RE_RUNTIME_LOG
 from neo3.wallet import account
 from neo3.network.payloads.verification import Signer
 
@@ -53,3 +56,20 @@ class RuntimeLogTest(SmartContractTestCase):
         self.assertEqual(1, len(self.runtime_logs))
         self.assertEqual(self.contract_hash, self.runtime_logs[0].contract)
         self.assertEqual(json.dumps(msg, separators=(',', ':')), self.runtime_logs[0].msg)
+
+    async def test_slow_log_reader(self):
+        """validate that logs are captured before `call` returns, even if the stdout reader thread lags behind"""
+
+        class SlowPattern:
+            def match(self, line):
+                match = RE_RUNTIME_LOG.match(line)
+                if match is not None:
+                    time.sleep(0.2)
+                return match
+
+        msg = "slow reader"
+        with mock.patch("boaconstructor.node.RE_RUNTIME_LOG", SlowPattern()):
+            await self.call("print_str", [msg], return_type=None)
+            self.assertEqual(1, len(self.runtime_logs))
+        self.assertEqual(self.contract_hash, self.runtime_logs[0].contract)
+        self.assertEqual(msg, self.runtime_logs[0].msg)
